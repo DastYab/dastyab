@@ -43,6 +43,7 @@ pub mod store;
 
 // ---- domain layers ------------------------------------------------------
 pub mod artifact;
+pub mod consumer_link;
 pub mod discovery;
 pub mod egress;
 pub mod mesh;

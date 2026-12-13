@@ -459,7 +459,7 @@ pub fn log_line(tag: &str, body: &str) -> String {
 /// `profile` is the profile the daemon should manage.
 pub fn systemd_unit(binary: &Path, profile: &str) -> String {
     format!(
-        "[Unit]\nDescription=DastYab protection daemon\nWants=network-online.target\nAfter=network-online.target\n\n[Service]\nType=simple\nExecStart={} daemon start --profile {} --foreground\nRestart=always\nRestartSec=30\nRuntimeMaxSec=1800\nStandardOutput=null\nStandardError=null\n\n[Install]\nWantedBy=default.target\n",
+        "[Unit]\nDescription=DastYab protection daemon\nWants=network-online.target\nAfter=network-online.target\n\n[Service]\nType=simple\nExecStart={} daemon start --profile {} --foreground\nRestart=always\nRestartSec=30\nRuntimeMaxSec=1800\n# Keep the journal. The daemon already logs to the profile's daemon.log, but\n# `StandardError=null` used to swallow crash output entirely — a restart loop\n# then looks identical to a healthy service from the outside. Journal is the\n# cheap diagnostic that makes a crash-loop loud instead of silent.\nStandardOutput=journal\nStandardError=journal\n\n[Install]\nWantedBy=default.target\n",
         binary.display(),
         profile
     )
@@ -1528,6 +1528,41 @@ async fn run_self_maintenance(
             log(&log_line(
                 "WARN",
                 &format!("proxy: down ({err}) — machine internet unaffected"),
+            ));
+        }
+    }
+
+    // 6.7. Supervise an external consumer parked behind the loopback proxy.
+    //
+    // The proxy module answers "can we reach the internet?". It cannot answer
+    // "is the downstream thing that depends on us still working?" — a gateway
+    // can be alive while the provider API it needs is unreachable on the raw
+    // network, and that is exactly the state a blackout produces. This pass
+    // closes the loop from the consumer's side.
+    //
+    // Only runs when the consumer is actually listening: probing a service the
+    // user is not running would log a failure forever and train them to ignore
+    // the log. Opt-in by existence, not by flag.
+    let consumer_port = 20128;
+    if crate::consumer_link::consumer_port_open(consumer_port) {
+        let probe = crate::consumer_link::LinkProbe::nine_router(consumer_port);
+        let link = crate::consumer_link::supervise_link(profile, &probe, 2).await;
+        if link.healthy && link.recovered {
+            log(&log_line(
+                "INFO",
+                &format!(
+                    "consumer link: recovered on '{}' (9router 127.0.0.1:20128 via proxy {})",
+                    link.node.clone().unwrap_or_else(|| "?".into()),
+                    crate::proxy::PROXY_HTTP_PORT
+                ),
+            ));
+        } else if !link.healthy {
+            log(&log_line(
+                "WARN",
+                &format!(
+                    "consumer link: 9router unreachable through proxy ({}) — it stays on its non-strict fallback, machine internet unaffected",
+                    link.last_error.unwrap_or_else(|| "unknown".into())
+                ),
             ));
         }
     }

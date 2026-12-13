@@ -5504,10 +5504,54 @@ async fn cmd_proxy(action: &str, profile: &str) -> Result<(), CFError> {
             println!("  (this affects only the browser you configure)");
             Ok(())
         }
+        "link" => {
+            // Closed-loop supervision of an external consumer (9router-shaped)
+            // that we pointed at the loopback proxy. Answers the question the
+            // proxy alone cannot: "is the thing I care about still reachable?".
+            use dastyab_core::consumer_link::{supervise_link, LinkProbe};
+            let port: u16 = std::env::var("DASTYAB_LINK_PORT")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(20128);
+            let probe = LinkProbe::nine_router(port);
+            let r = supervise_link(profile, &probe, 3).await;
+            println!(
+                "link: {} (consumer 127.0.0.1:{port})",
+                if r.healthy { "UP" } else { "DOWN" }
+            );
+            if let Some(n) = r.node.clone() {
+                println!("  proxy node: {n}");
+            }
+            println!(
+                "  {} (attempts: {})",
+                if r.recovered {
+                    "recovered — proxy was healed this cycle"
+                } else if r.healthy {
+                    "already healthy, nothing to heal"
+                } else {
+                    "still broken"
+                },
+                r.attempts
+            );
+            if let Some(e) = r.last_error.clone() {
+                println!("  last error: {e}");
+            }
+            println!("  system proxy: untouched (consumer bound non-strict, degrades to direct)");
+            if r.healthy {
+                Ok(())
+            } else {
+                Err(CFError::new(
+                    "proxy",
+                    r.last_error
+                        .unwrap_or_else(|| "link did not recover".into()),
+                    "Check the consumer process and `dastyab proxy status`.",
+                ))
+            }
+        }
         other => Err(CFError::new(
             "proxy",
             format!("unknown action '{other}'"),
-            "Use start | stop | restart | heal | status | env | pac.",
+            "Use start | stop | restart | heal | status | env | pac | link.",
         )),
     }
 }

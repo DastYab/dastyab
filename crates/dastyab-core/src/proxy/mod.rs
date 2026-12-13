@@ -393,9 +393,17 @@ pub struct ProxyStatus {
 
 /// Current status, verified (not merely "the port is listening").
 pub async fn proxy_status(profile: &str) -> ProxyStatus {
-    let st = load_state(profile);
+    let mut st = load_state(profile);
     let up = health().await;
     let now = crate::store::profiles::now_ts();
+    // `health()` just probed real egress this call, so a fresh pass means the
+    // timestamp is now — otherwise the report would say "UP (egress verified)"
+    // next to a timestamp from an earlier check and read as a lie about
+    // freshness. Persist it so the supervisor sees the same truth.
+    if up {
+        st.last_ok_ts = now;
+        save_state(profile, &st);
+    }
     ProxyStatus {
         up,
         node: st.node_alias.clone(),
@@ -915,7 +923,9 @@ mod tests {
             .join("\n");
         for needle in [
             "env::set_var",
-            "env::set_var",
+            "set_var(\"http_proxy",
+            "set_var(\"https_proxy",
+            "set_var(\"all_proxy",
             "Command::new(\"gsettings\")",
             "gsettings set",
             "/etc/environment",
