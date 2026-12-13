@@ -182,6 +182,12 @@ pub struct DaemonState {
     /// so the pool's `healthy` verdicts reflect *real* traffic, not just TLS.
     #[serde(default)]
     pub last_deep_verify_ts: i64,
+    /// Last epoch-seconds the independent loopback proxy was supervised.
+    /// The proxy is opt-in per application (it never edits the system proxy),
+    /// so it must self-heal without the user noticing a tunnel died: each tick
+    /// we verify real egress through it and rotate nodes on failure.
+    #[serde(default)]
+    pub last_proxy_check_ts: i64,
     /// Last epoch-seconds the out-of-band CT-anchor set was refreshed + pruned.
     /// Rate-limits crt.sh discovery + re-probe to
     /// `ANCHOR_REFRESH_INTERVAL_SECS` (doctrine §6.5: rate-limit expensive).
@@ -231,6 +237,7 @@ impl Default for DaemonState {
             last_discovery_ts: 0,
             last_node_decay_ts: 0,
             last_deep_verify_ts: 0,
+            last_proxy_check_ts: 0,
             last_anchors_refresh_ts: 0,
             last_ns_anchors_refresh_ts: 0,
             last_oob_pull_ts: 0,
@@ -1489,6 +1496,38 @@ async fn run_self_maintenance(
             log(&log_line(
                 "INFO",
                 "deep egress verify: no candidates (pool not yet probed)",
+            ));
+        }
+    }
+
+    // 6.6. Supervise the independent loopback proxy.
+    //
+    // Unlike the system-proxy mode this replaces, the proxy only affects apps
+    // that opted in — so a dead tunnel must never be allowed to linger, and it
+    // must never take the machine's internet with it. Each pass verifies real
+    // egress through BOTH inbounds (SOCKS5 + HTTP) and, on failure, rotates to
+    // the next healthy node. Cheap when healthy (one probe), bounded when not.
+    // Runs regardless of `net_up`: the proxy often *is* the working path.
+    const PROXY_CHECK_INTERVAL_SECS: i64 = 60;
+    if now - state.last_proxy_check_ts >= PROXY_CHECK_INTERVAL_SECS {
+        state.last_proxy_check_ts = now;
+        let r = crate::proxy::ensure_proxy(profile).await;
+        if r.up {
+            if r.rotated {
+                log(&log_line(
+                    "INFO",
+                    &format!(
+                        "proxy: recovered — rotated to '{}' (loopback 127.0.0.1:{}/{})",
+                        r.node.clone().unwrap_or_default(),
+                        crate::proxy::PROXY_SOCKS_PORT,
+                        crate::proxy::PROXY_HTTP_PORT
+                    ),
+                ));
+            }
+        } else if let Some(err) = r.error {
+            log(&log_line(
+                "WARN",
+                &format!("proxy: down ({err}) — machine internet unaffected"),
             ));
         }
     }

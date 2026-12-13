@@ -49,6 +49,7 @@ pub mod mesh;
 pub mod net;
 pub mod ops;
 pub mod probe;
+pub mod proxy;
 pub mod trust;
 pub mod tunnel;
 

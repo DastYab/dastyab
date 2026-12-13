@@ -734,11 +734,12 @@ mod tests {
             let val = crate::store::profiles::export_profile(&id).unwrap();
             let backup_path = bdir.join("good.json");
             std::fs::write(&backup_path, serde_json::to_string_pretty(&val).unwrap()).unwrap();
-            filetime::set_file_mtime(
-                &backup_path,
-                filetime::FileTime::from_unix_time(now - 500, 0),
-            )
-            .unwrap();
+            std::fs::File::open(&backup_path)
+                .unwrap()
+                .set_modified(
+                    std::time::UNIX_EPOCH + std::time::Duration::from_secs((now - 500) as u64),
+                )
+                .unwrap();
 
             // A recent workspace snapshot in the actual snapshots dir.
             let snapshots = crate::store::mem_dir().join("snapshots");
@@ -751,7 +752,11 @@ mod tests {
             .unwrap();
             let snap_path = snapshots.join(format!("{}-snapshot.dyb-snapshot.json", now - 200));
             crate::artifact::workspace_snapshot::write_snapshot_atomic(&snap, &snap_path).unwrap();
-            filetime::set_file_mtime(&snap_path, filetime::FileTime::from_unix_time(now - 200, 0))
+            std::fs::File::open(&snap_path)
+                .unwrap()
+                .set_modified(
+                    std::time::UNIX_EPOCH + std::time::Duration::from_secs((now - 200) as u64),
+                )
                 .unwrap();
 
             // Enable autosync and record a recent auto-backup in daemon state.

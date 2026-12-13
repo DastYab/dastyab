@@ -322,6 +322,7 @@ pub async fn run(
         } => cmd_mesh(&action, window, upstream, &name, &url),
         Command::Bond { action, frames } => cmd_bond(&action, frames),
         Command::Lifeline { action, profile } => cmd_lifeline(&action, &profile).await,
+        Command::Proxy { action, profile } => cmd_proxy(&action, &profile).await,
         Command::Nodes {
             action,
             profile,
@@ -5377,6 +5378,136 @@ async fn cmd_lifeline(action: &str, profile: &str) -> Result<(), CFError> {
             "Lifeline",
             format!("unknown action '{other}'"),
             "Use start | stop | status.",
+        )),
+    }
+}
+
+/// Independent resilience proxy: a loopback-only SOCKS5 + HTTP proxy that is
+/// fully self-healing and **never** modifies the machine's system proxy.
+///
+/// This exists because system-proxy mode is a trap: once the desktop's proxy is
+/// pointed at a local port, a dead tunnel takes the whole machine's internet
+/// down with it and needs a human to fix. Here the proxy is opt-in per app, so
+/// the direct path always survives.
+async fn cmd_proxy(action: &str, profile: &str) -> Result<(), CFError> {
+    use dastyab_core::proxy::{
+        ensure_proxy, env_hint, proxy_status, spawn_proxy, stop_proxy, write_pac, PROXY_HTTP_PORT,
+        PROXY_SOCKS_PORT,
+    };
+
+    match action.trim().to_lowercase().as_str() {
+        "start" => {
+            let r = spawn_proxy(profile).await;
+            if r.up {
+                println!(
+                    "proxy: UP — SOCKS5 127.0.0.1:{PROXY_SOCKS_PORT}, \
+                     HTTP 127.0.0.1:{PROXY_HTTP_PORT}"
+                );
+                println!("proxy: node = {}", r.node.unwrap_or_default());
+                println!("proxy: system proxy NOT touched — point apps at it yourself:");
+                for line in env_hint().lines() {
+                    println!("  {line}");
+                }
+                println!("proxy: or use the PAC file: dastyab proxy pac");
+                Ok(())
+            } else {
+                Err(CFError::new(
+                    "proxy",
+                    r.error.unwrap_or_else(|| "proxy did not start".into()),
+                    "Ensure the node pool has usable configs (dastyab nodes refill) \
+                     and xray is installed (DASTYAB_XRAY).",
+                ))
+            }
+        }
+        "stop" => {
+            let killed = stop_proxy(profile);
+            println!(
+                "proxy: {}",
+                if killed {
+                    "stopped"
+                } else {
+                    "nothing was running"
+                }
+            );
+            println!("proxy: system proxy was never modified — nothing to restore");
+            Ok(())
+        }
+        "restart" => {
+            stop_proxy(profile);
+            let r = ensure_proxy(profile).await;
+            if r.up {
+                println!("proxy: restarted, node = {}", r.node.unwrap_or_default());
+                Ok(())
+            } else {
+                Err(CFError::new(
+                    "proxy",
+                    r.error.unwrap_or_else(|| "restart failed".into()),
+                    "Check `dastyab proxy status` and the node pool.",
+                ))
+            }
+        }
+        "heal" => {
+            // Supervisor entry point — same call the daemon makes each tick.
+            let r = ensure_proxy(profile).await;
+            if r.up {
+                println!(
+                    "proxy: healthy, node = {}{}",
+                    r.node.unwrap_or_default(),
+                    if r.rotated { " (rotated)" } else { "" }
+                );
+                Ok(())
+            } else {
+                Err(CFError::new(
+                    "proxy",
+                    r.error.unwrap_or_else(|| "could not heal".into()),
+                    "Node pool may be exhausted; run `dastyab nodes refill`.",
+                ))
+            }
+        }
+        "status" => {
+            let s = proxy_status(profile).await;
+            println!(
+                "proxy: {}",
+                if s.up { "UP (egress verified)" } else { "DOWN" }
+            );
+            println!("  SOCKS5: 127.0.0.1:{}", s.socks_port);
+            println!("  HTTP:   127.0.0.1:{}", s.http_port);
+            if let Some(n) = s.node {
+                println!("  node:   {n}");
+            }
+            if s.up {
+                println!("  uptime: {}s", s.uptime_secs);
+            }
+            println!("  restarts this session: {}", s.restarts);
+            if let Some(ago) = s.last_ok_secs_ago {
+                println!("  last verified egress: {ago}s ago");
+            }
+            if let Some(e) = s.last_error {
+                println!("  last error: {e}");
+            }
+            println!("  system proxy: untouched (independent, opt-in per app)");
+            Ok(())
+        }
+        "env" => {
+            // Print only — deliberately never export into the parent shell.
+            println!("# Paste into ONE terminal to opt that shell in.");
+            println!("# This does not change your system proxy or any other process.");
+            println!("{}", env_hint());
+            Ok(())
+        }
+        "pac" => {
+            let p = write_pac(profile)?;
+            println!("proxy: PAC written to {}", p.display());
+            println!("  point a browser at it with:");
+            println!("    --proxy-pac-url=file://{}", p.display());
+            println!("  or: Settings → Network → Automatic proxy configuration URL");
+            println!("  (this affects only the browser you configure)");
+            Ok(())
+        }
+        other => Err(CFError::new(
+            "proxy",
+            format!("unknown action '{other}'"),
+            "Use start | stop | restart | heal | status | env | pac.",
         )),
     }
 }

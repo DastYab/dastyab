@@ -825,12 +825,26 @@ pub async fn start_tunnel_mode_for_persona(
             ))
         }
         TunnelMode::Device => {
-            std::env::set_var("http_proxy", format!("socks5h://127.0.0.1:{socks_port}"));
-            std::env::set_var("https_proxy", format!("socks5h://127.0.0.1:{socks_port}"));
+            // DELIBERATELY DOES NOTHING to the environment.
+            //
+            // This mode used to `set_var` http_proxy/https_proxy for the whole
+            // process tree. That is the exact failure the independent proxy
+            // exists to prevent: once a process inherits a proxy pointing at a
+            // loopback port, and that port dies, the process loses the internet
+            // entirely and needs a human to fix it. A blackout is the worst
+            // possible time for that.
+            //
+            // The tunnel itself is already up on `socks_port`. Opting in is a
+            // per-application decision the user makes explicitly — see
+            // `dastyab proxy` for the supported, self-healing path.
             let _ = child;
             Ok(format!(
-                "Tunnel on (mode=device). Env proxy set to \
-                 socks5h://127.0.0.1:{socks_port}."
+                "Tunnel on (mode=device requested, {}). NOT touching the system \
+                 or environment proxy by design — a dead loopback port would \
+                 take every inheriting process offline. Point apps at \
+                 socks5h://127.0.0.1:{socks_port} explicitly, or run \
+                 `dastyab proxy start` for a self-healing loopback proxy.",
+                persona.display_title()
             ))
         }
     }

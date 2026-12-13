@@ -132,7 +132,7 @@ mod tests {
             std::fs::write(&p, "{}").unwrap();
             let t = std::time::SystemTime::UNIX_EPOCH
                 + std::time::Duration::from_secs(1_000_000 + i as u64);
-            let _ = filetime::set_file_mtime(&p, filetime::FileTime::from_system_time(t));
+            let _ = std::fs::File::open(&p).and_then(|f| f.set_modified(t));
         }
         let removed = trim_backups(2);
         assert_eq!(removed, 3);

@@ -573,6 +573,20 @@ enum Command {
         #[arg(long, default_value = "default")]
         profile: String,
     },
+    /// Independent resilience proxy (loopback SOCKS5 + HTTP, opt-in per app).
+    ///
+    /// Runs a self-healing tunnel on 127.0.0.1:20808 (SOCKS5) and
+    /// 127.0.0.1:20809 (HTTP CONNECT). It NEVER modifies the system proxy:
+    /// point individual apps at it (or use the generated PAC file), so a dead
+    /// tunnel can never take the machine's internet down with it.
+    Proxy {
+        /// Action: start | stop | restart | status | env | pac.
+        #[arg()]
+        action: String,
+        /// Profile to operate on (default "default").
+        #[arg(long, default_value = "default")]
+        profile: String,
+    },
     /// Manage native config-storage nodes (imported from v2rayN or pasted).
     Nodes {
         /// Sub-command: import | paste | activate | list | clear | probe |
