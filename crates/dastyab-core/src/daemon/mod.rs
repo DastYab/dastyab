@@ -368,6 +368,37 @@ pub fn process_alive(pid: u32) -> bool {
     Path::new(&p).exists()
 }
 
+/// True only if `pid` is alive *and* it is actually a dastyab/khvarenah process.
+///
+/// A bare `process_alive` check on a pid file is unsound: pids are recycled.
+/// This machine had `/proc/2645` alive — an AppImageLauncher daemon that had
+/// inherited the number after the real daemon died — so every daemon start
+/// refused with "Already running (pid 2645)" while nothing of ours was running.
+/// Matching the executable name is the cheap discriminator that makes the pid
+/// file trustworthy. When `/proc/<pid>/cmdline` is unreadable we fall back to
+/// `process_alive` rather than inventing a false negative.
+#[cfg(unix)]
+pub fn process_is_ours(pid: u32) -> bool {
+    if !process_alive(pid) {
+        return false;
+    }
+    let cmdline = format!("/proc/{pid}/cmdline");
+    let raw = match std::fs::read(&cmdline) {
+        Ok(b) => b,
+        // Unreadable (permissions) — cannot prove it is foreign, so trust the
+        // liveness check rather than risk two daemons fighting over state.
+        Err(_) => return true,
+    };
+    let joined = String::from_utf8_lossy(&raw).replace('\0', " ");
+    let joined = joined.to_ascii_lowercase();
+    joined.contains("dastyab") || joined.contains("khvarenah")
+}
+
+#[cfg(not(unix))]
+pub fn process_is_ours(pid: u32) -> bool {
+    process_alive(pid)
+}
+
 /// True if a process with `pid` is alive (non-Unix placeholder).
 #[cfg(not(unix))]
 pub fn process_alive(pid: u32) -> bool {
@@ -376,20 +407,21 @@ pub fn process_alive(pid: u32) -> bool {
     pid != 0
 }
 
-/// True if a daemon is currently running (pid file exists AND process alive).
+/// True if a daemon is currently running (pid file exists AND is really ours).
 pub fn is_daemon_running(pid_file: &Path) -> bool {
     let pid: u32 = crate::store::read_or_default::<u32>(pid_file);
     if pid == 0 {
         return false;
     }
-    process_alive(pid)
+    process_is_ours(pid)
 }
 
 /// Acquire the pid file. Returns an error if another live daemon owns it.
-/// Cleans up a stale pid file (dead PID) automatically.
+/// Cleans up a stale pid file (dead PID, or a live pid that is not ours)
+/// automatically — a recycled pid must never block a restart forever.
 pub fn acquire_pid_file(pid_file: &Path, pid: u32) -> Result<(), CFError> {
     if let Some(existing) = crate::store::read_opt::<u32>(pid_file) {
-        if existing != 0 && process_alive(existing) && existing != pid {
+        if existing != 0 && existing != pid && process_is_ours(existing) {
             return Err(CFError::new(
                 "Daemon",
                 format!("Already running (pid {existing})."),
@@ -2953,6 +2985,31 @@ mod tests {
         assert!(acquire_pid_file(&cfg.pid_file, other).is_err());
         // The first owner is still recognized as running.
         assert!(is_daemon_running(&cfg.pid_file));
+    }
+
+    #[test]
+    fn stale_pid_reused_by_foreign_process_does_not_block_start() {
+        // Real bug: the daemon died but left `daemon.pid` = 2645. The kernel
+        // later handed 2645 to AppImageLauncher, so `process_alive(2645)` was
+        // true and every start refused with "Already running (pid 2645)"
+        // while nothing of ours was running. Distinct pid file so we don't
+        // disturb the other tests' shared "default" profile.
+        let _home = daemon_home();
+        let cfg = DaemonConfig::new("default");
+        // pid 1 is always alive and is never a dastyab process.
+        crate::store::write_json(&cfg.pid_file, &1u32).unwrap();
+
+        // A foreign live pid must not count as "our daemon".
+        assert!(!process_is_ours(1), "pid 1 is not us");
+        assert!(
+            !is_daemon_running(&cfg.pid_file),
+            "a recycled pid must not report the daemon as running"
+        );
+        // And acquiring must succeed instead of refusing.
+        assert!(
+            acquire_pid_file(&cfg.pid_file, std::process::id()).is_ok(),
+            "a foreign live pid must not block acquisition"
+        );
     }
 
     #[test]
