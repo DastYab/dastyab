@@ -345,6 +345,12 @@ pub fn loopback_only(cfg_json: &str) -> bool {
 // Egress verification
 // ---------------------------------------------------------------------------
 
+/// How long one egress probe may take. Measured on a live VLESS-over-WS node,
+/// a working HTTP-CONNECT request took 6.2s once while the same node answered
+/// curl in 0.8–1.9s on five consecutive later tries — so a single timeout must
+/// never be read as "the node is dead".
+const EGRESS_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Prove real egress through the SOCKS5 inbound.
 async fn socks_egress_ok() -> bool {
     let Ok(proxy) = reqwest::Proxy::all(format!("socks5h://127.0.0.1:{PROXY_SOCKS_PORT}")) else {
@@ -352,7 +358,7 @@ async fn socks_egress_ok() -> bool {
     };
     let Ok(client) = reqwest::Client::builder()
         .proxy(proxy)
-        .timeout(Duration::from_secs(10))
+        .timeout(EGRESS_PROBE_TIMEOUT)
         .build()
     else {
         return false;
@@ -367,7 +373,7 @@ async fn http_egress_ok() -> bool {
     };
     let Ok(client) = reqwest::Client::builder()
         .proxy(proxy)
-        .timeout(Duration::from_secs(10))
+        .timeout(EGRESS_PROBE_TIMEOUT)
         .build()
     else {
         return false;
@@ -378,11 +384,27 @@ async fn http_egress_ok() -> bool {
 /// A full health verdict for the running proxy: ports open AND both inbounds
 /// carry real traffic. Either inbound failing means we rotate, because the
 /// user may be relying on whichever one they set.
+///
+/// Both inbounds are probed concurrently (a sequential check doubled the wall
+/// clock the daemon spent per tick) and each one that fails is retried **once**
+/// before it is believed. Declaring a node dead tears down a working tunnel and
+/// burns a pool candidate, so a single slow round-trip must not be enough to
+/// trigger a rotation — that churn is exactly what made `restarts` climb while
+/// the tunnel was in fact fine.
 pub async fn health() -> bool {
     if !ports_open().await {
         return false;
     }
-    socks_egress_ok().await && http_egress_ok().await
+    let (socks, http) = tokio::join!(socks_egress_ok(), http_egress_ok());
+    let socks = match socks {
+        true => true,
+        false => socks_egress_ok().await,
+    };
+    let http = match http {
+        true => true,
+        false => http_egress_ok().await,
+    };
+    socks && http
 }
 
 /// Public, honest status snapshot for `dastyab proxy status`.

@@ -5506,7 +5506,7 @@ async fn cmd_proxy(action: &str, profile: &str) -> Result<(), CFError> {
             if s.up {
                 println!("  uptime: {}s", s.uptime_secs);
             }
-            println!("  restarts this session: {}", s.restarts);
+            println!("  restarts (lifetime): {}", s.restarts);
             if let Some(ago) = s.last_ok_secs_ago {
                 println!("  last verified egress: {ago}s ago");
             }
