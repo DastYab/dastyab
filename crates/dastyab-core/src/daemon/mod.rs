@@ -391,7 +391,37 @@ pub fn process_is_ours(pid: u32) -> bool {
     };
     let joined = String::from_utf8_lossy(&raw).replace('\0', " ");
     let joined = joined.to_ascii_lowercase();
-    joined.contains("dastyab") || joined.contains("khvarenah")
+    // Brand-alone is NOT a valid ownership test: the retired 0.1.x binary
+    // `/home/amir/.local/bin/khvarenah daemon start ...` also contains
+    // "khvarenah", so a pidfile left pointing at it looked "ours" forever.
+    // Every service start then died with "Already running (pid N)" and
+    // systemd Restart=always turned that into an infinite 30s crash loop
+    // (194 restarts, one core pegged, fans audible).
+    //
+    // The sound discriminator is the executable the pid actually resolves to:
+    // same binary path as us, or a dastyab-named binary. A foreign or retired
+    // binary must never be able to block startup permanently.
+    let exe_ok = std::fs::read_link(format!("/proc/{pid}/exe"))
+        .map(|p| {
+            let p = p.to_string_lossy().to_ascii_lowercase();
+            let self_exe = std::env::current_exe()
+                .map(|c| c.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            (!self_exe.is_empty() && p == self_exe)
+                || std::path::Path::new(&p)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().contains("dastyab"))
+                    .unwrap_or(false)
+        })
+        .unwrap_or(false);
+
+    if exe_ok {
+        return true;
+    }
+    // No /proc/<pid>/exe (platform or permissions): fall back to the command
+    // line, but require the dastyab brand specifically. The retired khvarenah
+    // tombstone is deliberately excluded — it must never hold this lock.
+    joined.contains("dastyab")
 }
 
 #[cfg(not(unix))]
