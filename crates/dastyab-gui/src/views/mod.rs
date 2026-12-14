@@ -15,6 +15,7 @@ pub mod configs;
 pub mod history;
 pub mod multilayer;
 pub mod profiles;
+pub mod proxy;
 pub mod tokens;
 
 pub use crate::app::{CARD, CARD_STROKE, GOLD, GOLD_DIM, TEXT};

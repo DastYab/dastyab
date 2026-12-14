@@ -48,11 +48,12 @@ enum View {
     Settings,
     Autonomy,
     Multilayer,
+    Proxy,
 }
 
 impl View {
-    /// The twelve-item sidebar, in order.
-    const ALL: [View; 12] = [
+    /// The thirteen-item sidebar, in order.
+    const ALL: [View; 13] = [
         View::Dashboard,
         View::DeployScan,
         View::Profiles,
@@ -65,6 +66,7 @@ impl View {
         View::Settings,
         View::Autonomy,
         View::Multilayer,
+        View::Proxy,
     ];
 
     fn label(self) -> &'static str {
@@ -81,6 +83,7 @@ impl View {
             View::Settings => "Settings",
             View::Autonomy => "Autonomy",
             View::Multilayer => "Multi-Layer Tunnel",
+            View::Proxy => "Resilience Proxy",
         }
     }
 
@@ -100,8 +103,26 @@ impl View {
             View::Settings => "⚙",
             View::Autonomy => "🤖",
             View::Multilayer => "🧅",
+            View::Proxy => "🛡",
         }
     }
+}
+
+/// Cached state for the Resilience Proxy view.
+///
+/// The verified status comes from a real egress probe, so it is fetched on
+/// demand (view open / explicit refresh) rather than every frame — probing
+/// the tunnel 60×/second would defeat the point.
+#[derive(Debug, Clone, Default)]
+pub struct ProxyUi {
+    /// Last verified status snapshot (`None` until the first probe).
+    pub status: Option<dastyab_core::proxy::ProxyStatus>,
+    /// Free-form note shown under the controls.
+    pub note: String,
+    /// Absolute path of the last PAC file written, if any.
+    pub pac_path: String,
+    /// Set when a status probe is in flight, so we don't spawn duplicates.
+    pub probing: bool,
 }
 
 /// How the Saved Configs manager sorts its snapshot list.
@@ -277,6 +298,8 @@ pub struct DastYabApp {
     pub ml_chrome_persist: bool,
     pub ml_note: String,
     pub ml_output: String,
+    /// Resilience Proxy view state (verified status + user-facing notes).
+    pub proxy_ui: ProxyUi,
     // blackout drill output (self-test of the fallback ladder)
     pub drill_output: String,
     // protection daemon control
@@ -563,6 +586,7 @@ impl DastYabApp {
             ml_chrome_persist: true,
             ml_note: String::new(),
             ml_output: String::new(),
+            proxy_ui: ProxyUi::default(),
             drill_output: String::new(),
             daemon_note: String::new(),
             light_timeout_s: profile.config.light_timeout_secs,
@@ -1436,6 +1460,13 @@ impl DastYabApp {
                                 // Multi-layer tunnel result goes to its own pane.
                                 self.ml_output = summary.clone();
                                 self.ml_note = "Done.".to_string();
+                            } else if task.starts_with("proxy-") {
+                                // Resilience proxy: refresh the cached verified
+                                // status, then show the outcome on its own pane.
+                                self.proxy_ui.probing = false;
+                                self.proxy_ui.note = summary.clone();
+                                self.push_log(&format!("[done] {task}: {summary}"));
+                                self.state.reload_pending = true;
                             } else {
                                 self.note = format!("✓ {task}: {summary}");
                             }
@@ -1462,6 +1493,10 @@ impl DastYabApp {
                     } else if task.starts_with("ml-") {
                         self.ml_output = format!("✗ {task} failed: {}", error.brief());
                         self.ml_note = error.brief();
+                    } else if task.starts_with("proxy-") {
+                        self.proxy_ui.probing = false;
+                        self.proxy_ui.note = format!("✗ {task} failed: {}", error.brief());
+                        self.push_log(&format!("[err]  {task}: {}", error.explain()));
                     } else {
                         self.note = error.brief();
                         self.error_banner = Some(error.explain());
@@ -2535,6 +2570,7 @@ impl DastYabApp {
                             View::Settings => self.settings_panel(ui, p),
                             View::Autonomy => self.autonomy_panel(ui, p),
                             View::Multilayer => self.multilayer_panel(ui),
+                            View::Proxy => self.proxy_panel(ui),
                         }
                     });
                 });
@@ -4409,8 +4445,105 @@ impl DastYabApp {
         }
     }
 
+    /// Resilience Proxy panel: the independent, opt-in, self-healing loopback
+    /// proxy. Reads cached verified status; every mutation runs on the async
+    /// bridge so a slow rotation never freezes the UI.
+    fn proxy_panel(&mut self, ui: &mut egui::Ui) {
+        use crate::views::proxy::ProxyAction;
+        use dastyab_core::proxy;
+
+        // First time this view is shown, kick off a verified status probe.
+        if self.proxy_ui.status.is_none() && !self.proxy_ui.probing {
+            self.proxy_ui.probing = true;
+            let pid = self.state.active_profile_id.clone();
+            self.spawn_ml_task("proxy-status", async move {
+                let s = proxy::proxy_status(&pid).await;
+                Ok::<String, CFError>(status_summary(&s))
+            });
+        }
+
+        let action = crate::views::proxy::show(ui, self);
+        match action {
+            Some(ProxyAction::Start) => {
+                let pid = self.state.active_profile_id.clone();
+                self.proxy_ui.note =
+                    "Starting — rotating the pool until real egress is proven…".to_string();
+                self.spawn_ml_task("proxy-start", async move {
+                    let r = proxy::spawn_proxy(&pid).await;
+                    if !r.up {
+                        return Err(CFError::new(
+                            "proxy",
+                            r.error.unwrap_or_else(|| "proxy did not start".into()),
+                            "Ensure the node pool has usable configs \
+                             (dastyab nodes refill) and xray is installed.",
+                        ));
+                    }
+                    Ok::<String, CFError>(format!(
+                        "proxy UP — SOCKS5 127.0.0.1:{}, HTTP 127.0.0.1:{} (node {})",
+                        proxy::PROXY_SOCKS_PORT,
+                        proxy::PROXY_HTTP_PORT,
+                        r.node.unwrap_or_default()
+                    ))
+                });
+            }
+            Some(ProxyAction::Stop) => {
+                let pid = self.state.active_profile_id.clone();
+                let killed = proxy::stop_proxy(&pid);
+                self.proxy_ui.note = if killed {
+                    "Stopped. System proxy was never modified — nothing to restore.".to_string()
+                } else {
+                    "Nothing was running.".to_string()
+                };
+                self.proxy_ui.status = None;
+            }
+            Some(ProxyAction::Heal) => {
+                let pid = self.state.active_profile_id.clone();
+                self.proxy_ui.note = "Healing — probing egress and rotating if needed…".to_string();
+                self.spawn_ml_task("proxy-heal", async move {
+                    let r = proxy::ensure_proxy(&pid).await;
+                    if !r.up {
+                        return Err(CFError::new(
+                            "proxy",
+                            r.error.unwrap_or_else(|| "could not heal".into()),
+                            "Node pool may be exhausted; run `dastyab nodes refill`.",
+                        ));
+                    }
+                    Ok::<String, CFError>(format!(
+                        "proxy healthy on {}{}",
+                        r.node.unwrap_or_default(),
+                        if r.rotated { " (rotated)" } else { "" }
+                    ))
+                });
+            }
+            Some(ProxyAction::WritePac) => {
+                let pid = self.state.active_profile_id.clone();
+                match proxy::write_pac(&pid) {
+                    Ok(p) => {
+                        self.proxy_ui.pac_path = p.display().to_string();
+                        self.proxy_ui.note = format!(
+                            "PAC written. Launch one browser with \
+                             --proxy-pac-url=file://{} — no system change.",
+                            p.display()
+                        );
+                    }
+                    Err(e) => self.proxy_ui.note = format!("write PAC failed: {}", e.brief()),
+                }
+            }
+            Some(ProxyAction::Refresh) => {
+                let pid = self.state.active_profile_id.clone();
+                self.proxy_ui.note = "Probing real egress…".to_string();
+                self.proxy_ui.probing = true;
+                self.spawn_ml_task("proxy-status", async move {
+                    let s = proxy::proxy_status(&pid).await;
+                    Ok::<String, CFError>(status_summary(&s))
+                });
+            }
+            None => {}
+        }
+    }
+
     /// The Multi-Layer Tunnel panel: configure your final server, choose how
-    /// the tunnel is applied (device / Chrome / local proxy), and test AI
+    /// the tunnel is applied (Chrome / local proxy), and test AI
     /// Studio + Gemini access through the chain.
     fn multilayer_panel(&mut self, ui: &mut egui::Ui) {
         let action = crate::views::multilayer::show(ui, self);
@@ -4558,6 +4691,25 @@ impl DastYabApp {
         self.running.push(name.clone());
         self.ml_output = format!("⏳ {name}…");
         bridge::spawn(&name, tx, fut);
+    }
+}
+
+/// One-line human summary of a verified proxy status, used as the bridge
+/// `Done` payload so the note under the controls reflects a real probe.
+fn status_summary(s: &dastyab_core::proxy::ProxyStatus) -> String {
+    if s.up {
+        format!(
+            "proxy UP — SOCKS5 127.0.0.1:{} · HTTP 127.0.0.1:{} · node {} · uptime {}s",
+            s.socks_port,
+            s.http_port,
+            s.node.clone().unwrap_or_else(|| "?".into()),
+            s.uptime_secs
+        )
+    } else {
+        format!(
+            "proxy DOWN — last error: {}",
+            s.last_error.clone().unwrap_or_else(|| "not running".into())
+        )
     }
 }
 
@@ -4826,6 +4978,29 @@ fn open_folder(dir: &std::path::Path) {
 #[allow(clippy::await_holding_lock)]
 mod tests {
     use super::*;
+
+    /// The GUI must never offer a "whole device" / system-proxy mode.
+    ///
+    /// That mode wrote the desktop proxy (gsettings / environment) to point at
+    /// a loopback port. When the tunnel died, every app lost the internet and
+    /// a human had to undo it — the exact failure the independent, opt-in
+    /// Resilience Proxy exists to prevent. A well-meaning "restore the option"
+    /// edit would silently reintroduce it, so this pins the contract.
+    #[test]
+    fn gui_offers_no_whole_device_system_proxy_mode() {
+        let view = include_str!("views/multilayer.rs");
+        let code: String = view
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for needle in ["\"device\"", "Whole device", "whole device"] {
+            assert!(
+                !code.contains(needle),
+                "the GUI must not offer a system-wide proxy mode (found {needle:?})"
+            );
+        }
+    }
 
     /// Serializes tests that mutate the process-global `DYB_WRANGLER_BIN`
     /// env var (the mock-wrangler injection seam). Rust runs tests in parallel
@@ -5295,6 +5470,7 @@ mod tests {
             ml_chrome_persist: true,
             ml_note: String::new(),
             ml_output: String::new(),
+            proxy_ui: ProxyUi::default(),
             drill_output: String::new(),
             daemon_note: String::new(),
             light_timeout_s: 0,
@@ -5518,6 +5694,7 @@ mod tests {
                 ml_chrome_persist: true,
                 ml_note: String::new(),
                 ml_output: String::new(),
+                proxy_ui: ProxyUi::default(),
                 drill_output: String::new(),
                 daemon_note: String::new(),
                 light_timeout_s: 0,
@@ -5684,6 +5861,7 @@ mod tests {
                 ml_chrome_persist: true,
                 ml_note: String::new(),
                 ml_output: String::new(),
+                proxy_ui: ProxyUi::default(),
                 drill_output: String::new(),
                 daemon_note: String::new(),
                 light_timeout_s: 0,
@@ -5889,6 +6067,7 @@ mod tests {
                 ml_chrome_persist: true,
                 ml_note: String::new(),
                 ml_output: String::new(),
+                proxy_ui: ProxyUi::default(),
                 drill_output: String::new(),
                 daemon_note: String::new(),
                 light_timeout_s: 0,

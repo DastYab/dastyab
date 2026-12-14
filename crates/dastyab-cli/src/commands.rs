@@ -4183,7 +4183,35 @@ async fn daemon_loop(cfg: dastyab_core::daemon::DaemonConfig) -> Result<(), CFEr
         if sleep != 0 && sleep != interval {
             interval = sleep;
         }
-        tokio::time::sleep(Duration::from_secs(sleep)).await;
+        // Sleep in segments, supervising the independent loopback proxy on its
+        // own ≤60s cadence while we wait.
+        //
+        // This is the fix for a real defect: the proxy supervisor lived only
+        // inside `daemon_tick`, and the loop then slept for the whole cycle
+        // interval — 300s at best, 6h after backoff. The supervisor's own 60s
+        // gate was therefore unreachable, so a killed tunnel stayed down for
+        // hours and only `dastyab proxy start` (run by a human) brought it
+        // back. Nothing inside the tick can heal a proxy that is *sleeping*.
+        //
+        // Only apps explicitly pointed at the proxy depend on it, so a failure
+        // here can never take the machine's internet with it — but it must
+        // still recover promptly, because during a blackout the proxy is the
+        // working path.
+        let mut remaining = sleep;
+        while remaining > 0 {
+            let slice = remaining.min(dastyab_core::daemon::PROXY_CHECK_INTERVAL_SECS as u64);
+            tokio::time::sleep(Duration::from_secs(slice)).await;
+            remaining -= slice;
+            dastyab_core::daemon::supervise_proxy(&active_profile, &mut state, &mut |line| {
+                daemon_log_append(&cfg.log_path, line)
+            })
+            .await;
+            save_daemon_state(&active_profile, &state)?;
+            // A stop request must not wait out a 6h backoff.
+            if cfg.stop_file.exists() {
+                break;
+            }
+        }
     }
 }
 

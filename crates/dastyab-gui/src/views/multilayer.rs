@@ -2,10 +2,15 @@
 //!
 //! One panel that ties the whole rescue chain together for a normal user:
 //!   1. Paste your **final server** (your own VPN / VLESS link).
-//!   2. Choose HOW the tunnel is applied — whole device, DastYab's
-//!      dedicated Chrome (AI Studio), or a local SOCKS5 proxy for any app.
+//!   2. Choose HOW the tunnel is applied — DastYab's dedicated Chrome
+//!      (AI Studio) or a local SOCKS5 proxy for any app.
 //!   3. Test access to AI Studio + Gemini (and even call Gemini) through the
 //!      chain.
+//!
+//! Deliberately no "whole device" / system-proxy mode: writing the desktop
+//! proxy means a dead loopback port takes the entire machine's internet down
+//! and needs a human to undo. The independent, self-healing, opt-in proxy
+//! lives in the Resilience Proxy view instead.
 //!
 //! The final-server config is persisted per profile; the Gemini API key is
 //! stored in the profile dir (out of git). All network work runs on the
@@ -110,14 +115,6 @@ pub fn show(ui: &mut egui::Ui, app: &mut DastYabApp) -> Option<MultilayerAction>
                         "proxy",
                         "Local proxy",
                         "Expose a SOCKS5 proxy on 127.0.0.1 — any app can point at it.",
-                    ),
-                    (
-                        "device",
-                        "Whole device",
-                        concat!(
-                            "Route the whole device via the environment proxy ",
-                            "(best-effort system-wide)."
-                        ),
                     ),
                 ];
                 for (id, label, desc) in modes {

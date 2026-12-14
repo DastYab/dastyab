@@ -1539,30 +1539,14 @@ async fn run_self_maintenance(
     // must never take the machine's internet with it. Each pass verifies real
     // egress through BOTH inbounds (SOCKS5 + HTTP) and, on failure, rotates to
     // the next healthy node. Cheap when healthy (one probe), bounded when not.
-    // Runs regardless of `net_up`: the proxy often *is* the working path.
-    const PROXY_CHECK_INTERVAL_SECS: i64 = 60;
-    if now - state.last_proxy_check_ts >= PROXY_CHECK_INTERVAL_SECS {
-        state.last_proxy_check_ts = now;
-        let r = crate::proxy::ensure_proxy(profile).await;
-        if r.up {
-            if r.rotated {
-                log(&log_line(
-                    "INFO",
-                    &format!(
-                        "proxy: recovered — rotated to '{}' (loopback 127.0.0.1:{}/{})",
-                        r.node.clone().unwrap_or_default(),
-                        crate::proxy::PROXY_SOCKS_PORT,
-                        crate::proxy::PROXY_HTTP_PORT
-                    ),
-                ));
-            }
-        } else if let Some(err) = r.error {
-            log(&log_line(
-                "WARN",
-                &format!("proxy: down ({err}) — machine internet unaffected"),
-            ));
-        }
-    }
+    //
+    // The CLI loop ALSO calls `supervise_proxy` on its own ≤60s cadence while
+    // it waits out a long sleep. Without that second call site this block only
+    // ran once per cycle, and because the cycle interval backs off to 6h the
+    // "60s" gate below was unreachable in practice: after a kill the proxy sat
+    // down for hours. Keeping it here too means the tick and the wait path
+    // share one implementation and one dedupe timestamp.
+    supervise_proxy(profile, state, log).await;
 
     // 6.7. Supervise an external consumer parked behind the loopback proxy.
     //
@@ -2136,6 +2120,56 @@ async fn try_start_lifeline(profile: &str, state: &mut DaemonState, log: &mut dy
     }
 }
 
+/// Minimum seconds between proxy supervision passes.
+///
+/// The proxy is the thing that has to recover *fast* during a blackout, so it
+/// gets its own cadence, independent of the cycle backoff. One pass is a cheap
+/// egress probe when healthy and a bounded rotation when not.
+pub const PROXY_CHECK_INTERVAL_SECS: i64 = 60;
+
+/// Supervise the independent loopback proxy at its own cadence.
+///
+/// Called from `daemon_tick` *and* from the CLI loop's sleep-wait path. The
+/// second call site is what makes the proxy actually self-healing: the loop
+/// sleeps for the cycle interval (300s up to a 6h backoff), so anything that
+/// only ran inside the tick inherited that sleep and could leave the proxy
+/// down for hours. Deduped by `state.last_proxy_check_ts` so calling it from
+/// both places never double-probes.
+///
+/// Returns whether a pass actually ran this call.
+pub async fn supervise_proxy(
+    profile: &str,
+    state: &mut DaemonState,
+    log: &mut dyn FnMut(&str),
+) -> bool {
+    let now = crate::store::now_ts() as i64;
+    if now - state.last_proxy_check_ts < PROXY_CHECK_INTERVAL_SECS {
+        return false;
+    }
+    state.last_proxy_check_ts = now;
+
+    let r = crate::proxy::ensure_proxy(profile).await;
+    if r.up {
+        if r.rotated {
+            log(&log_line(
+                "INFO",
+                &format!(
+                    "proxy: recovered — rotated to '{}' (loopback 127.0.0.1:{}/{})",
+                    r.node.clone().unwrap_or_default(),
+                    crate::proxy::PROXY_SOCKS_PORT,
+                    crate::proxy::PROXY_HTTP_PORT
+                ),
+            ));
+        }
+    } else if let Some(err) = r.error {
+        log(&log_line(
+            "WARN",
+            &format!("proxy: down ({err}) — machine internet unaffected"),
+        ));
+    }
+    true
+}
+
 pub async fn daemon_tick(
     profile: &str,
     state: &mut DaemonState,
@@ -2665,6 +2699,35 @@ mod tests {
         crate::egress::eob_anchor::set_verify_enabled(false);
         crate::discovery::harvest::set_discovery_enabled(false);
         tmp
+    }
+
+    /// The proxy must be supervised on its own fast cadence, never gated by the
+    /// cycle backoff. A regression here is invisible in a unit test but leaves
+    /// the proxy down for hours in production, so pin the constant relationship
+    /// explicitly: the proxy interval must be far below the *initial* cycle
+    /// interval, which is itself the floor the loop sleeps for.
+    #[test]
+    fn proxy_supervision_cadence_is_independent_of_cycle_backoff() {
+        // `const` block, not a runtime `assert!`: the comparison is between two
+        // compile-time constants, so clippy rejects the plain assert as dead
+        // weight (`assertions_on_constants`). Failing the build at compile time
+        // is also strictly better than failing at test time.
+        const _: () = assert!(
+            PROXY_CHECK_INTERVAL_SECS <= 60,
+            "proxy supervision must stay on a ≤60s cadence"
+        );
+        const _: () = assert!(
+            (PROXY_CHECK_INTERVAL_SECS as u64) < DEFAULT_INITIAL_INTERVAL_SECS,
+            "proxy cadence must be shorter than the initial cycle interval"
+        );
+        // Keep one runtime assertion so the test still shows up as executed and
+        // reports the concrete numbers when it does drift.
+        assert!(
+            (PROXY_CHECK_INTERVAL_SECS as u64) < DEFAULT_INITIAL_INTERVAL_SECS,
+            "proxy cadence ({}s) must be shorter than the initial cycle interval ({}s)",
+            PROXY_CHECK_INTERVAL_SECS,
+            DEFAULT_INITIAL_INTERVAL_SECS
+        );
     }
 
     #[test]

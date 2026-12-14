@@ -59,7 +59,14 @@ const BAD_NODE_CAP: usize = 400;
 const MAX_CANDIDATES_PER_ATTEMPT: usize = 24;
 /// Smaller budget for the daemon's periodic supervisor, which must not stall a
 /// tick for minutes re-testing a dead pool (the refill path handles that).
-const MAX_CANDIDATES_DAEMON: usize = 6;
+///
+/// Sized from observed behaviour, not guesswork: with 6, a tick where the
+/// last-known node had just died would walk six dead candidates and give up,
+/// then repeat that every 60s forever while 2000+ healthy-looking nodes sat
+/// idle in the pool — the proxy stayed down until a human ran
+/// `dastyab proxy start` (24 candidates, which succeeded on the same pool).
+/// 12 still bounds a tick to roughly a couple of minutes worst-case.
+const MAX_CANDIDATES_DAEMON: usize = 12;
 /// Endpoint used to prove real egress. Any HTTP answer proves the path reaches
 /// the public internet; a transport error proves it does not.
 const EGRESS_PROBE_URL: &str = "https://www.gstatic.com/generate_204";
@@ -491,11 +498,17 @@ fn ranked_candidates(profile: &str, prefer: Option<&str>) -> Vec<V2RayNode> {
 /// Harvested pools carry junk aliases (a bare `[`, an emoji fragment, an empty
 /// string). Showing that in `proxy status` is useless, so fall back to the
 /// scheme plus `host:port` parsed out of the share link.
+///
+/// A source name is also not a node name. GitHub/Telegram ingest stores the
+/// *source* in `alias` when the config had no name, which made `proxy status`
+/// report `node = github` — useless when the thing you actually need to know
+/// during a blackout is whether your exit is domestic or foreign.
 fn node_label(n: &V2RayNode) -> String {
     let alias = n.alias.trim();
     let usable = alias.len() >= 3
         && alias.chars().any(|c| c.is_ascii_alphanumeric())
-        && !alias.chars().all(|c| "[](){}<>#|-_. ".contains(c));
+        && !alias.chars().all(|c| "[](){}<>#|-_. ".contains(c))
+        && !is_source_name(alias);
     if usable {
         return alias.to_string();
     }
@@ -506,6 +519,28 @@ fn node_label(n: &V2RayNode) -> String {
     let hostport = hostport.split('?').next().unwrap_or(hostport);
     let scheme = n.url.split("://").next().unwrap_or("node");
     format!("{scheme}://{hostport}")
+}
+
+/// True when a value is a harvest *source* label, never a node name.
+fn is_source_name(s: &str) -> bool {
+    matches!(
+        s.to_ascii_lowercase().as_str(),
+        "github"
+            | "telegram"
+            | "tg"
+            | "ct"
+            | "ct_anchor"
+            | "ct-anchor"
+            | "ns_anchor"
+            | "ns-anchor"
+            | "anchor"
+            | "harvest"
+            | "refill"
+            | "reseed"
+            | "manual"
+            | "unknown"
+            | "import"
+    )
 }
 
 /// Whether a share link negotiates real transport encryption (TLS / REALITY).
@@ -961,6 +996,32 @@ mod tests {
             ..n
         };
         assert_eq!(node_label(&named), "US-fast-01");
+    }
+
+    /// A source name must never be presented as a node name.
+    #[test]
+    fn source_name_alias_falls_back_to_host_port() {
+        // Real case: GitHub ingest stores `alias: "github"` when a config has
+        // no name, and `proxy status` printed `node = github` while carrying
+        // foreign traffic. The exit host is the actionable fact.
+        let n = V2RayNode {
+            id: "y".into(),
+            alias: "github".into(),
+            url: "vless://uuid@104.20.0.89:2053?security=tls&type=ws#github".into(),
+            source_index: None,
+            source: "github".into(),
+            added_epoch: 0.0,
+            published_epoch: None,
+            last_checked_epoch: None,
+            healthy: Some(false),
+        };
+        assert_eq!(node_label(&n), "vless://104.20.0.89:2053");
+        // A real name that merely contains a source word still survives.
+        let named = V2RayNode {
+            alias: "github-fra-01".into(),
+            ..n
+        };
+        assert_eq!(node_label(&named), "github-fra-01");
     }
 
     /// Plaintext VLESS must be recognised as unencrypted so ranking can push it
